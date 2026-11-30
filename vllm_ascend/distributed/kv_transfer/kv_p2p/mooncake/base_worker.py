@@ -336,11 +336,15 @@ class MooncakeBaseConnectorWorker:
                 spec_index = self.layer_name_to_spec_index[layer_name]
                 spec = self.kv_cache_specs[spec_index]
                 caches = as_kv_cache_tensors(cache_or_caches)
-                shared_page_metadata = (
-                    self._get_shared_page_metadata(caches)
-                    if isinstance(spec, (MLAAttentionSpec, SlidingWindowMLASpec))
-                    else None
-                )
+                # Packed multi-section pages transfer as whole pages: one
+                # byte descriptor per page. Detection is purely geometric
+                # (shared storage, equal page strides, section spans tiling
+                # the full stride), so it also matches the int8_qfa packet
+                # [K | K_descale | V] views (and C8-MXFP payloads) while
+                # standard planar K/V views -- whose sections live far apart
+                # -- still fail the tiling check and take the per-view path
+                # below unchanged.
+                shared_page_metadata = self._get_shared_page_metadata(caches)
                 if shared_page_metadata is not None and _is_component_major_mla_binding(spec, caches):
                     # MooncakeV2 is layout-agnostic: it only needs the raw
                     # block's base address, length, and stride.  Publish the
