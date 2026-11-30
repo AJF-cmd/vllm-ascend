@@ -316,12 +316,15 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
       index_put_ A/B reference, which materializes the whole per-layer
       pool per call).
     - Read path: decode steps keep one QFA call per step (paged INT8
-      read, the 1.9x bandwidth win); pure-prefill steps route to BF16
-      FIA when ``VLLM_ASCEND_QFA_A3_PREFILL_FIA`` is on (default) -- a
-      fresh prompt runs the stock FIA on the current-step q/k/v, while
-      cached histories are gathered + dequantized from the packet views
-      to dense BF16 (probe p1b_v3 contract; the QFA prefill kernel is
-      1.72x/40% slower than FIA and not fixable near-term).
+      read, the 1.9x bandwidth win); steps carrying prefill rows route
+      those rows to BF16 FIA when ``VLLM_ASCEND_QFA_A3_PREFILL_FIA`` is
+      on (default) -- a fresh prompt runs the stock FIA on the
+      current-step q/k/v, while cached histories are gathered +
+      dequantized from the packet views to dense BF16 (probe p1b_v3
+      contract; the QFA prefill kernel is 1.72x/40% slower than FIA and
+      not fixable near-term). Mixed decode+prefill batches split into a
+      QFA call for the leading decode rows plus a gather+FIA call for
+      the prefill rows.
 
     Precondition violations fail fast (unsupported model shapes must not
     silently detour to a different numerics path).
@@ -591,16 +594,17 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         if key is not None and value is not None and self.kv_sharing_target_layer_name is None:
             self.reshape_and_cache(query, key, value, kv_cache, attn_metadata, output)
 
-        # Pure-prefill steps read BF16 via FIA and skip the QFA prefill
-        # kernel degradation (probe p1b_v3: gather+dequant+FIA matches the
-        # int8-semantics software reference at rel_fro 0.61%). Guards:
-        # eager only (graph capture bakes the QFA call; the dummy capture
-        # batch is DecodeOnly and build_for_graph_capture rejects
-        # PrefillNoCache anyway, but keep the branch uncapturable under
-        # any config); pure-prefill batches only (no decode rows -- a
-        # mixed batch keeps the single QFA call until phase 2); the
-        # length-list lengths must agree or the batch shape is not the
-        # plain eager form the FIA contract relies on.
+        # Prefill rows read BF16 via FIA and skip the QFA prefill kernel
+        # degradation (probe p1b_v3: gather+dequant+FIA matches the
+        # int8-semantics software reference at rel_fro 0.61%). Pure-prefill
+        # batches route the whole step; a mixed batch (decode rows first,
+        # sort_batch_req_ids ordering) splits into one QFA call for the
+        # decode rows plus one gather+FIA call for the prefill rows.
+        # Guards: eager only (graph capture bakes the QFA call; the dummy
+        # capture batch is DecodeOnly and build_for_graph_capture rejects
+        # PrefillNoCache anyway, but keep the branch uncapturable under any
+        # config); the length-list lengths must agree or the batch shape
+        # is not the plain eager form the FIA contract relies on.
         if (
             envs.VLLM_ASCEND_QFA_A3_PREFILL_FIA
             and not _EXTRA_CTX.capturing
@@ -608,7 +612,6 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             and value is not None
             and self.kv_sharing_target_layer_name is None
             and attn_metadata.causal
-            and attn_metadata.num_decodes == 0
             and attn_metadata.num_prefills > 0
             and len(attn_metadata.actual_seq_lengths_q) == len(attn_metadata.seq_lens_list)
             and attn_metadata.attn_state
@@ -701,23 +704,116 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         if state_name not in AscendQFA3Int8Impl._fia_logged_states:
             AscendQFA3Int8Impl._fia_logged_states.add(state_name)
             logger.info(
-                "A3 QFA INT8: pure-prefill step routed to BF16 FIA "
-                "(state=%s, reqs=%d, tokens=%d); int8 cache write unchanged.",
+                "A3 QFA INT8: prefill rows routed to BF16 FIA "
+                "(state=%s, decodes=%d, prefill_reqs=%d, tokens=%d); "
+                "mixed batches split into QFA decode rows + FIA prefill rows.",
                 state_name,
-                len(attn_metadata.seq_lens_list),
+                attn_metadata.num_decodes,
+                attn_metadata.num_prefills,
                 attn_metadata.num_actual_tokens,
             )
 
         if attn_metadata.attn_state == AscendAttentionState.PrefillNoCache:
+            # NoCache implies a pure-prefill batch (a decode row would
+            # break the state); no decode-rows call is needed.
             return super().forward_impl(query, key, value, kv_cache, attn_metadata, output)
 
+        num_decodes = attn_metadata.num_decodes
+        num_decode_tokens = attn_metadata.num_decode_tokens
+        if num_decodes > 0:
+            self._forward_qfa_decode_rows(query, kv_cache, attn_metadata, num_decodes, num_decode_tokens, output)
+        self._forward_fia_gather_rows(query, kv_cache, attn_metadata, num_decodes, num_decode_tokens, output)
+        return output
+
+    def _forward_qfa_decode_rows(
+        self,
+        query: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        num_decodes: int,
+        num_decode_tokens: int,
+        output: torch.Tensor,
+    ) -> None:
+        """QFA paged read for the leading decode rows of a mixed batch.
+
+        Mirrors the whole-batch QFA call with leading slices: the v2
+        runner sorts decode requests first (sort_batch_req_ids), so
+        queries [0, num_decode_tokens), block-table rows [:num_decodes]
+        and the leading cu_seqlens/seqused entries form a self-contained
+        decode batch. Numerics are identical to the single-call form the
+        mixed batch used before the split.
+        """
+        from cann_ops_transformer.ops import quant_flash_attn
+
+        k_nz, k_descale, v_nz = kv_cache
+        q_int8, q_descale = torch_npu.npu_dynamic_quant(
+            query[:num_decode_tokens], dst_type=torch.int8
+        )
+        q_descale_nt = q_descale.t().contiguous()  # NT: (Q_N, Q_T)
+
+        v_scale = self._layer_v_scale(attn_metadata)
+        p_scale, _, _ = self._capture_safe_constants(query.device)
+        cu_seqlens_q, seqused_kv = self._step_lengths(attn_metadata, attn_metadata.num_actual_tokens)
+
+        q_ends = attn_metadata.actual_seq_lengths_q
+        # Tight query-length upper bound for the decode slice (MTP verify
+        # rows carry num_speculative_tokens+1 queries per request).
+        decode_q_max = max(
+            q_ends[i] - (q_ends[i - 1] if i else 0) for i in range(num_decodes)
+        )
+
+        attn_out, _ = quant_flash_attn(
+            q_int8,
+            k_nz,
+            v_nz,
+            q_descale_nt,
+            k_descale,
+            v_scale,
+            QFA_INT8_GQA_QUANT_MODE,
+            block_table=self._qfa_block_table(attn_metadata, num_decodes),
+            cu_seqlens_q=cu_seqlens_q[: num_decodes + 1],
+            seqused_kv=seqused_kv[:num_decodes],
+            p_scale=p_scale,
+            metadata=None,
+            softmax_scale=self.scale,
+            mask_mode=QFA_MASK_CAUSAL if decode_q_max > 1 else QFA_MASK_NO_MASK,
+            win_left=-1,
+            win_right=-1,
+            max_seqlen_q=decode_q_max,
+            max_seqlen_kv=int(self.vllm_config.model_config.max_model_len),
+            layout_q="TND",
+            layout_q_descale="NT",
+            layout_kv="PA_NZ",
+            layout_out="TND",
+            return_softmax_lse=False,
+        )
+        output[:num_decode_tokens] = attn_out.view(num_decode_tokens, self.num_heads, self.head_size)
+
+    def _forward_fia_gather_rows(
+        self,
+        query: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, ...],
+        attn_metadata: AscendMetadata,
+        num_decodes: int,
+        num_decode_tokens: int,
+        output: torch.Tensor,
+    ) -> None:
+        """BF16 gather+dequant+FIA for the trailing prefill rows (p1b_v3).
+
+        Works for both batch forms: num_decodes==0 is the pure-prefill
+        phase-1 path (offsets are no-ops); num_decodes>0 addresses the
+        request range [num_decodes:] and the token range
+        [num_decode_tokens, num_actual_tokens) of a split mixed batch.
+        """
         num_tokens = attn_metadata.num_actual_tokens
         k_nz, kd_view, v_nz = kv_cache
         block_size = self._kernel_block_size()
-        seq_lens = attn_metadata.seq_lens_list
-        num_reqs = len(seq_lens)
+        seq_lens_all = attn_metadata.seq_lens_list
+        num_reqs = len(seq_lens_all)
+        prefill_reqs = num_reqs - num_decodes
+        seq_lens = seq_lens_all[num_decodes:]
         max_pages = (max(seq_lens) + block_size - 1) // block_size
-        block_table = attn_metadata.block_tables[:num_reqs, :max_pages]
+        block_table = attn_metadata.block_tables[num_decodes : num_reqs, :max_pages]
         flat = block_table.reshape(-1).to(torch.long)
 
         # Request-major dense gather: page rows in block-table order, then
@@ -731,7 +827,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         g_kd = kd_view[flat].permute(0, 2, 1).reshape(-1, n_heads)
         g_v = v_nz[flat].permute(0, 3, 1, 2, 4).reshape(-1, n_heads, head_dim)
         keep = torch.zeros(
-            num_reqs * max_pages * block_size, dtype=torch.bool, device=flat.device
+            prefill_reqs * max_pages * block_size, dtype=torch.bool, device=flat.device
         )
         row = 0
         for seq_len in seq_lens:
@@ -742,21 +838,25 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
         v_deq = g_v[keep].to(torch.bfloat16)
         v_deq.mul_(self._layer_v_scale(attn_metadata).view(1, n_heads, 1).to(torch.bfloat16))
 
-        # FIA TND dense contract: both length lists are cumulative end
-        # offsets without a leading zero; the causal sparse mode requires
-        # the int8 splitfuse mask (attn_metadata.attn_mask).
+        # FIA TND dense contract (probe p1b_v3): both length lists are
+        # cumulative end offsets without a leading zero -- for the mixed
+        # case the query list rebases by the decode token count, which the
+        # cumulative form makes a plain subtraction. The causal sparse
+        # mode requires the int8 splitfuse mask (attn_metadata.attn_mask).
+        q_ends = attn_metadata.actual_seq_lengths_q[num_decodes:]
+        q_lens = [q - num_decode_tokens for q in q_ends]
         kv_lens = []
         running_total = 0
         for seq_len in seq_lens:
             running_total += seq_len
             kv_lens.append(running_total)
         attn_out, _ = torch_npu.npu_fused_infer_attention_score(
-            query=query[:num_tokens],
+            query=query[num_decode_tokens:num_tokens],
             key=k_deq,
             value=v_deq,
             input_layout="TND",
             atten_mask=attn_metadata.attn_mask,
-            actual_seq_lengths=attn_metadata.actual_seq_lengths_q,
+            actual_seq_lengths=q_lens,
             actual_seq_lengths_kv=kv_lens,
             num_heads=self.num_heads,
             num_key_value_heads=n_heads,
@@ -764,8 +864,7 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             sparse_mode=FIA_SPARSE_MODE_CAUSAL,
             block_size=block_size,
         )
-        output[:num_tokens] = attn_out
-        return output
+        output[num_decode_tokens:num_tokens] = attn_out
 
     def _qfa_block_table(self, attn_metadata, batch_size: int) -> torch.Tensor:
         """block_table at kernel-block granularity.
