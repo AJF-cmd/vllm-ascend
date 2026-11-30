@@ -478,10 +478,15 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             # (dim0 stride != inner product). Padded rows are clamped to
             # slot 0 (null block) upstream, keeping shapes static for
             # aclgraph capture.
-            from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_kv_payload
+            from vllm_ascend.ops.triton.qfa_kv_scatter import scatter_k_descale, scatter_kv_payload
 
             scatter_kv_payload(k_int8, k_nz, (pages, pos))
             scatter_kv_payload(v_int8, v_nz, (pages, pos))
+            # K descale [T, N] -> (Bn, N, Bs): one program per token with
+            # the same slot pair as the payload scatter -- removes the
+            # write path's last strided index_put_ (its 3-D view
+            # materialization measured ~17.9 MB / ~24 us per call).
+            scatter_k_descale(k_descale_tok, k_descale, (pages, pos))
         else:
             # A/B reference: scatter payloads into the NZ views via strided
             # index_put_. A token's K/V payload is the [Df, 32] tail at
@@ -505,15 +510,12 @@ class AscendQFA3Int8Impl(AscendAttentionBackendImpl):
             k_nz.index_put_(nz_index, payload_src)
             payload_src_v = v_int8.view(num_tokens, n_heads, num_frags, nz_last)
             v_nz.index_put_(nz_index, payload_src_v)
-
-        # K descale [T, N] -> (Bn, N, Bs): the 3-D view is fully indexed.
-        # Its strided materialization is only ~17.9 MB (~24 us measured), so
-        # index_put stays even on the fused-scatter path.
-        _, idx_n, _ = self._capture_safe_constants(pages.device)
-        idx_page = pages.view(num_tokens, 1).expand(num_tokens, n_heads)
-        idx_n_2d = idx_n.view(1, n_heads).expand(num_tokens, n_heads)
-        idx_pos = pos.view(num_tokens, 1).expand(num_tokens, n_heads)
-        k_descale.index_put_((idx_page, idx_n_2d, idx_pos), k_descale_tok)
+            # K descale [T, N] -> (Bn, N, Bs): index_put_ A/B reference
+            # (the scatter path writes it via scatter_k_descale).
+            idx_page = pages.view(num_tokens, 1).expand(num_tokens, n_heads)
+            idx_n_2d = idx_n.view(1, n_heads).expand(num_tokens, n_heads)
+            idx_pos = pos.view(num_tokens, 1).expand(num_tokens, n_heads)
+            k_descale.index_put_((idx_page, idx_n_2d, idx_pos), k_descale_tok)
 
         from vllm_ascend.attention.attention_v1 import notify_kv_cache_written
 
