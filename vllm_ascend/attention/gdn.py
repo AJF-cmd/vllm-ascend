@@ -66,6 +66,7 @@ from vllm_ascend.ops.triton.fla.fused_qkvzba_split_reshape import fused_qkvzba_s
 from vllm_ascend.ops.triton.fla.utils import clear_ssm_states
 from vllm_ascend.ops.triton.mamba.causal_conv1d import causal_conv1d_update_varlen, extract_last_width
 from vllm_ascend.ops.triton.mamba.state_index import gather_ssm_states, scatter_ssm_states_
+from vllm_ascend.ops.triton.mamba.spec_split_merge import merge_batch_rows, split_batch_rows, split_rows_compat
 from vllm_ascend.ops.triton.qwen4_exp.fused_gdn_prepare import fused_gdn_prepare
 from vllm_ascend.ops.triton.qwen4_exp.gdn_layer_norm_scatter import gdn_layer_norm_scatter_npu
 from vllm_ascend.utils import npu_stream_switch
@@ -849,8 +850,10 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
                 mixed_qkv_spec = mixed_qkv
                 mixed_qkv_non_spec = None
             else:
-                mixed_qkv_spec = mixed_qkv.index_select(0, spec_token_indx)
-                mixed_qkv_non_spec = mixed_qkv.index_select(0, non_spec_token_indx)
+                # One fused launch replaces the spec/non-spec index_select pair.
+                mixed_qkv_spec, mixed_qkv_non_spec = split_rows_compat(
+                    mixed_qkv, spec_token_indx, non_spec_token_indx
+                )
         else:
             mixed_qkv_spec = None
             mixed_qkv_non_spec = mixed_qkv
@@ -1077,29 +1080,31 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
         has_non_spec_tokens = attn_metadata.num_prefills > 0 or attn_metadata.num_decodes > 0
         is_mixed_batch = has_spec_decode and has_non_spec_tokens
 
-        if has_spec_decode:
-            if is_mixed_batch:
-                a_non_spec = a.index_select(0, non_spec_token_indx)
-                b_non_spec = b.index_select(0, non_spec_token_indx)
-            else:
-                a_non_spec = b_non_spec = None
-        else:
-            a_non_spec, b_non_spec = a, b
-
         a_spec = b_spec = None
+        a_non_spec = b_non_spec = None
         g_spec = beta_spec = None
         g_non_spec = beta_non_spec = None
 
+        if has_spec_decode:
+            if is_mixed_batch:
+                # One fused launch per tensor replaces the separate spec and
+                # non-spec index_select pairs. The non-spec halves serve the
+                # RecoverSSM gating below and the prefill tail in 2.3, which
+                # previously re-gathered the same rows.
+                a_spec, a_non_spec = split_rows_compat(a, spec_token_indx, non_spec_token_indx)
+                b_spec, b_non_spec = split_rows_compat(b, spec_token_indx, non_spec_token_indx)
+        else:
+            a_non_spec, b_non_spec = a, b
+
         if use_recoverssm:
             # Verify computes its own gates from the raw projections.
-            a_spec, b_spec = a, b
+            if a_spec is None:
+                a_spec, b_spec = a, b
             if is_mixed_batch:
-                a_spec = a.index_select(0, spec_token_indx)
-                b_spec = b.index_select(0, spec_token_indx)
                 g_non_spec, beta_non_spec = DeviceOperator.fused_gdn_gating(
                     self.A_log,
-                    a.index_select(0, non_spec_token_indx),
-                    b.index_select(0, non_spec_token_indx),
+                    a_non_spec,
+                    b_non_spec,
                     self.dt_bias,
                 )
         elif has_spec_decode or attn_metadata.num_decodes > 0:
@@ -1108,10 +1113,11 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
             else:
                 g, beta = DeviceOperator.fused_gdn_gating(self.A_log, a, b, self.dt_bias)
             if is_mixed_batch:
-                g_spec = g.index_select(1, spec_token_indx)
-                beta_spec = beta.index_select(1, spec_token_indx)
-                g_non_spec = g.index_select(1, non_spec_token_indx)
-                beta_non_spec = beta.index_select(1, non_spec_token_indx)
+                # The gating output carries a leading batch dim; split its
+                # token rows in one launch and keep the [1, num_rows, ...]
+                # layout the recurrent kernels expect.
+                g_spec, g_non_spec = split_batch_rows(g, spec_token_indx, non_spec_token_indx)
+                beta_spec, beta_non_spec = split_batch_rows(beta, spec_token_indx, non_spec_token_indx)
             elif has_spec_decode:
                 g_spec, beta_spec = g, beta
             else:
@@ -1434,14 +1440,17 @@ class AscendGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         # 3. Merge core attention output
         if has_spec_decode and core_attn_out_non_spec is not None:
-            merged_out = torch.empty(
-                (1, num_actual_tokens, *core_attn_out_spec.shape[2:]),
-                dtype=core_attn_out_non_spec.dtype,
-                device=core_attn_out_non_spec.device,
+            # One fused launch replaces the empty buffer plus the spec and
+            # non-spec index_copy_ pair. The NPU IndexPutV2 path is slow here
+            # (about 50us per call in A5 profiles) and stalls the eager
+            # segment between graph replays.
+            recurrent_out = merge_batch_rows(
+                core_attn_out_spec,
+                core_attn_out_non_spec,
+                spec_token_indx,
+                non_spec_token_indx,
+                num_actual_tokens,
             )
-            merged_out.index_copy_(1, spec_token_indx, core_attn_out_spec)
-            merged_out.index_copy_(1, non_spec_token_indx, core_attn_out_non_spec)
-            recurrent_out = merged_out.squeeze(0)
         elif has_spec_decode:
             recurrent_out = core_attn_out_spec.squeeze(0)
         else:
