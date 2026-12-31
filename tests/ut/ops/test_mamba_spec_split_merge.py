@@ -137,9 +137,11 @@ def test_merge_rows_spec_matches_index_copy(monkeypatch, num_spec, num_non_spec,
     )
     assert returned is out
     assert torch.equal(out, reference)
+    # Two wrapper calls ran (allocated and provided out); the contract check
+    # targets the second launch, which used the caller-provided buffer.
     if num_rows > 0 and all(inner_shape):
-        assert len(kernel.launches) == 1
-        launch = kernel.launches[0]
+        assert len(kernel.launches) == 2
+        launch = kernel.launches[-1]
         assert launch["args"][5:10] == (
             spec_source.stride(0),
             non_spec_source.stride(0),
@@ -257,4 +259,4 @@ def test_merge_batch_rows_matches_index_copy_pair(monkeypatch, inner_shape):
         strided[:, :2], strided[:, 2:], spec_indices, non_spec_indices, 6
     )
     assert kernel.launches == []
-    assert merged.shape == (6, *inner_shape)
+    assert merged.shape == (6, *strided.shape[2:])
